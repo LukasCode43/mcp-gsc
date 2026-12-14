@@ -7,6 +7,14 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ---
 
+## Using this fork
+
+Run `uvx --from git+https://github.com/LukasCode43/mcp-gsc.git mcp-gsc` with the Google credentials described below. The PyPI examples below install the upstream release.
+
+For `batch_url_inspection` and `check_indexing_issues`, provide up to 10 URLs, one per line. Blank lines are ignored. Repeated URLs use one inspection per distinct URL within each call. Results and counts still include each input occurrence in order.
+
+`check_indexing_issues` reports missing or inconclusive verdicts under `inspection_failed`. An unknown fetch state alone does not trigger a fetch alert.
+
 ## What's New
 
 ### [0.6.0] - December 2026

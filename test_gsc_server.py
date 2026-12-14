@@ -67,62 +67,23 @@ class TestAuth(unittest.TestCase):
         self.assertNotEqual(mod.TOKEN_FILE, os.path.join(mod.SCRIPT_DIR, "token.json"))
 
     def test_old_token_migrated_silently(self):
-        """On first run after upgrade, a token at the old SCRIPT_DIR location is moved.
+        """Exercise migration without touching a developer's checkout or config."""
+        import runpy
+        import shutil
+        from pathlib import Path
 
-        SCRIPT_DIR is derived from __file__ at module load time, so this test places a
-        real token.json in the actual SCRIPT_DIR and re-imports with a fresh GSC_CONFIG_DIR.
-        The test cleans up after itself regardless of outcome.
-        """
-        # Discover the real SCRIPT_DIR by importing once
-        if "gsc_server" in sys.modules:
-            del sys.modules["gsc_server"]
-        with patch.dict(os.environ, {"GSC_SKIP_OAUTH": "true", "GSC_DATA_STATE": "all",
-                                     "GSC_ALLOW_DESTRUCTIVE": "false"}, clear=False):
-            import gsc_server as _tmp
-        actual_script_dir = _tmp.SCRIPT_DIR
-        del sys.modules["gsc_server"]
-
-        old_token_path = os.path.join(actual_script_dir, "token.json")
-        old_token_content = '{"test": "migration_test"}'
-        preexisting_backup = None
-
-        with tempfile.TemporaryDirectory() as new_config_dir:
-            try:
-                # Back up any real existing token so we don't destroy it
-                if os.path.exists(old_token_path):
-                    preexisting_backup = old_token_path + ".test_bak"
-                    import shutil as _shutil
-                    _shutil.copy2(old_token_path, preexisting_backup)
-
-                # Place test token in old location
-                with open(old_token_path, "w") as f:
-                    f.write(old_token_content)
-
-                # Re-import with new config dir (no token there yet → migration should fire)
-                env = {
-                    "GSC_SKIP_OAUTH": "true",
-                    "GSC_DATA_STATE": "all",
-                    "GSC_ALLOW_DESTRUCTIVE": "false",
-                    "GSC_CONFIG_DIR": new_config_dir,
-                }
-                with patch.dict(os.environ, env, clear=False):
-                    import gsc_server as mod
-
-                new_token_path = os.path.join(new_config_dir, "token.json")
-                self.assertTrue(os.path.exists(new_token_path), "Token was not migrated to new location")
-                self.assertFalse(os.path.exists(old_token_path), "Old token was not removed after migration")
-                with open(new_token_path) as f:
-                    self.assertEqual(f.read(), old_token_content)
-
-            finally:
-                del sys.modules["gsc_server"]
-                # Clean up any leftover test token in SCRIPT_DIR
-                if os.path.exists(old_token_path):
-                    os.remove(old_token_path)
-                # Restore original token if it existed
-                if preexisting_backup and os.path.exists(preexisting_backup):
-                    import shutil as _shutil
-                    _shutil.move(preexisting_backup, old_token_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "gsc_server.py"
+            shutil.copyfile(Path(__file__).with_name(script.name), script)
+            old = root / "token.json"
+            new = root / "config" / "token.json"
+            content = '{"test": "migration_test"}'
+            old.write_text(content, encoding="utf-8")
+            with patch.dict(os.environ, {"GSC_SKIP_OAUTH": "true", "GSC_CONFIG_DIR": str(new.parent)}):
+                runpy.run_path(str(script))
+            self.assertFalse(old.exists())
+            self.assertEqual(new.read_text(encoding="utf-8"), content)
 
     def test_expired_token_refresh_succeeds(self):
         """If refresh succeeds, get_gsc_service_oauth returns without error."""
@@ -666,6 +627,57 @@ class TestBatchUrlInspection(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             row["rich_results"]["issues"][0]["message"], "Missing field 'image'"
         )
+
+    async def test_invalid_batches_do_not_start_auth(self):
+        mod = _load_module()
+        with patch.object(mod, "get_gsc_service") as auth:
+            for tool in (mod.batch_url_inspection, mod.check_indexing_issues):
+                for urls in (" \n ", "https://example.com/a\n" * 11):
+                    self.assertTrue((await tool("sc-domain:example.com", urls)).isError)
+            auth.assert_not_called()
+
+    async def test_duplicates_use_one_request_per_distinct_url_per_batch(self):
+        mod = _load_module()
+        service = _make_service()
+        inspect = service.urlInspection().index().inspect
+        inspect.return_value.execute.return_value = {
+            "inspectionResult": {"indexStatusResult": {"verdict": "PASS"}}
+        }
+        pages = ["https://example.com/A", "https://example.com/a", "https://example.com/A"]
+        urls = "  \r\n ".join(pages)
+        with patch.object(mod, "get_gsc_service", return_value=service):
+            rows = json.loads(await mod.batch_url_inspection("sc-domain:example.com", urls))
+            self.assertEqual(inspect.call_count, 2)
+            self.assertEqual([row["url"] for row in rows["results"]], pages)
+            report = json.loads(await mod.check_indexing_issues("sc-domain:example.com", urls))
+            self.assertEqual(inspect.call_count, 4)
+            self.assertEqual(report["indexed_urls"], pages)
+            self.assertEqual(report["summary"]["total_checked"], 3)
+
+    async def test_incomplete_inspections_do_not_create_false_alerts(self):
+        mod = _load_module()
+        service = _make_service()
+        statuses = {
+            "missing": {},
+            "unknown": {"verdict": "VERDICT_UNSPECIFIED"},
+            "pass": {"verdict": "PASS"},
+            "unspecified": {"verdict": "PASS", "pageFetchState": "PAGE_FETCH_STATE_UNSPECIFIED"},
+            "broken": {"verdict": "FAIL", "pageFetchState": "NOT_FOUND"},
+        }
+
+        def inspect(body):
+            status = statuses[body["inspectionUrl"].split("/")[-1]]
+            request = MagicMock()
+            request.execute.return_value = {"inspectionResult": {"indexStatusResult": status}}
+            return request
+
+        service.urlInspection().index().inspect.side_effect = inspect
+        urls = "\n".join(f"https://example.com/{key}" for key in statuses)
+        with patch.object(mod, "get_gsc_service", return_value=service):
+            report = json.loads(await mod.check_indexing_issues("sc-domain:example.com", urls))
+        self.assertEqual(report["summary"]["inspection_failed"], 2)
+        self.assertEqual(report["summary"]["not_indexed"], 1)
+        self.assertEqual(report["issues"]["fetch_issues"], ["https://example.com/broken - NOT_FOUND"])
 
     async def test_batch_limit_enforced_at_10_urls(self):
         mod = _load_module()

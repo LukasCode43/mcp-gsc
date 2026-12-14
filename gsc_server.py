@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import asyncio
 import logging
 import os
@@ -1359,6 +1359,35 @@ def _inspect_single_url(site_url: str, page_url: str) -> Dict[str, Any]:
         return {"url": page_url, "error": str(e)}
 
 
+async def _inspect_urls(site_url: str, urls: List[str], worker: Callable) -> List[dict]:
+    """Inspect each distinct URL once per call, preserving input order and multiplicity."""
+    semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
+
+    async def run(url: str):
+        async with semaphore:
+            return await asyncio.to_thread(worker, site_url, url)
+
+    unique = list(dict.fromkeys(urls))
+    rows = await asyncio.gather(*(run(url) for url in unique))
+    by_url = dict(zip(unique, rows))
+    return [by_url[url] for url in urls]
+
+
+async def _inspection_batch(site_url: str, urls: str, worker: Callable) -> List[dict] | CallToolResult:
+    guard = _platform_guard(site_url, "URL inspection")
+    if guard:
+        return guard
+    pages = [line.strip() for line in urls.splitlines() if line.strip()]
+    if not pages:
+        return _tool_error("No URLs provided for inspection.")
+    if len(pages) > 10:
+        return _tool_error(f"Too many URLs provided ({len(pages)}). Please limit to 10 URLs per batch to avoid API quota issues.")
+
+    # Refresh the token once before starting workers with separate HTTP transports.
+    await asyncio.to_thread(get_gsc_service)
+    return await _inspect_urls(site_url, pages, worker)
+
+
 @mcp.tool()
 async def batch_url_inspection(site_url: str, urls: str) -> str:
     """
@@ -1373,40 +1402,15 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         urls: List of URLs to inspect, one per line
     """
-    guard = _platform_guard(site_url, "URL inspection")
-    if guard:
-        return guard
     try:
-        # Validate auth once up front. This also refreshes the OAuth token a single
-        # time so the concurrent workers below reuse it without racing on token.json.
-        get_gsc_service()
-
-        # Parse URLs
-        url_list = [url.strip() for url in urls.split('\n') if url.strip()]
-
-        if not url_list:
-            return _tool_error("No URLs provided for inspection.")
-
-        if len(url_list) > 10:
-            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
-
-        # Inspect concurrently. The URL Inspection API is slow (especially on
-        # sc-domain:* properties); running 10 URLs sequentially blew past the MCP
-        # client's default 60s timeout (#31). google-api-python-client is blocking,
-        # so each call runs in a worker thread with its own service instance.
-        semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
-
-        async def _run(page_url: str) -> Dict[str, Any]:
-            async with semaphore:
-                return await asyncio.to_thread(_inspect_single_url, site_url, page_url)
-
-        # asyncio.gather preserves the order of url_list.
-        results = await asyncio.gather(*[_run(u) for u in url_list])
+        results = await _inspection_batch(site_url, urls, _inspect_single_url)
+        if isinstance(results, CallToolResult):
+            return results
 
         return json.dumps({
             "site_url": site_url,
             "count": len(results),
-            "results": list(results),
+            "results": results,
         })
 
     except Exception as e:
@@ -1438,10 +1442,12 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
             return result
 
         inspection = response["inspectionResult"]
-        index_status = inspection.get("indexStatusResult", {})
-
-        verdict = index_status.get("verdict", "UNKNOWN")
-        coverage = index_status.get("coverageState", "Unknown")
+        index_status = inspection.get("indexStatusResult") or {}
+        verdict = index_status.get("verdict")
+        if verdict not in {"PASS", "NEUTRAL", "FAIL"}:
+            result["inspection_failed"] = f"{page_url} - No conclusive indexing verdict"
+            return result
+        coverage = index_status.get("coverageState") or "Unknown"
 
         if verdict != "PASS" or "not indexed" in coverage.lower() or "excluded" in coverage.lower():
             result["not_indexed"] = f"{page_url} - {coverage}"
@@ -1460,7 +1466,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
             result["robots_blocked"] = page_url
 
         fetch_state = index_status.get("pageFetchState", "")
-        if fetch_state != "SUCCESSFUL":
+        if fetch_state and fetch_state not in {"SUCCESSFUL", "PAGE_FETCH_STATE_UNSPECIFIED"}:
             result["fetch_issues"] = f"{page_url} - {fetch_state}"
     except Exception as e:
         result["inspection_failed"] = f"{page_url} - Error: {str(e)}"
@@ -1478,33 +1484,10 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         urls: List of URLs to check, one per line
     """
-    guard = _platform_guard(site_url, "URL inspection")
-    if guard:
-        return guard
     try:
-        # Validate auth once up front (also refreshes the token so the concurrent
-        # workers below reuse it without racing on token.json).
-        get_gsc_service()
-
-        # Parse URLs
-        url_list = [url.strip() for url in urls.split('\n') if url.strip()]
-
-        if not url_list:
-            return _tool_error("No URLs provided for inspection.")
-
-        if len(url_list) > 10:
-            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
-
-        # Inspect concurrently — same reasoning as batch_url_inspection (#31): the
-        # sequential loop timed out on sc-domain:* properties near the 10-URL cap.
-        semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
-
-        async def _run(page_url: str) -> Dict[str, Optional[str]]:
-            async with semaphore:
-                return await asyncio.to_thread(_check_indexing_single_url, site_url, page_url)
-
-        # asyncio.gather preserves url_list order.
-        per_url = await asyncio.gather(*[_run(u) for u in url_list])
+        per_url = await _inspection_batch(site_url, urls, _check_indexing_single_url)
+        if isinstance(per_url, CallToolResult):
+            return per_url
 
         # Aggregate the per-URL classifications by category, in input order.
         issues_summary = {
@@ -1523,7 +1506,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
         return json.dumps({
             "site_url": site_url,
             "summary": {
-                "total_checked": len(url_list),
+                "total_checked": len(per_url),
                 "indexed": len(issues_summary["indexed"]),
                 "not_indexed": len(issues_summary["not_indexed"]),
                 "inspection_failed": len(issues_summary["inspection_failed"]),
@@ -2498,13 +2481,7 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
         to_inspect = [] if platform else [p["key"] for p in losing_pages[:inspect_top]]
         index_check = []
         if to_inspect:
-            semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
-
-            async def inspect(url):
-                async with semaphore:
-                    return await asyncio.to_thread(_inspect_single_url, site_url, url)
-
-            index_check = list(await asyncio.gather(*[inspect(u) for u in to_inspect]))
+            index_check = await _inspect_urls(site_url, to_inspect, _inspect_single_url)
 
         return json.dumps({
             "site_url": site_url,
